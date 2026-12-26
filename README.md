@@ -5,7 +5,7 @@ An end-to-end predictive Machine Learning pipeline and quantitative betting stra
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![XGBoost](https://img.shields.io/badge/Model-XGBoost-orange.svg)](https://xgboost.readthedocs.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Portfolio](https://img.shields.io/badge/Portfolio-jlopvs24.github.io-blueviolet.svg)](https://jlopvs24.github.io)
+[![Portfolio](https://img.shields.io/badge/Portfolio-juanlobl.github.io-blueviolet.svg)](https://juanlobl.github.io)
 
 ---
 
@@ -116,7 +116,7 @@ The main entry point provides an interactive command-line interface with 7 modul
 
 ### 1. Prerequisites & Environment Setup
 ```bash
-git clone https://github.com/Jlopvs24/ufc_prediction_and_betting_recommender.git
+git clone https://github.com/juanlobl/ufc_prediction_and_betting_recommender.git
 cd ufc_prediction_and_betting_recommender
 
 python -m venv venv
@@ -134,7 +134,7 @@ python app.py
 
 ### Juan López Blasco
 
-### [Website](https://jlopvs24.github.io/)
+### [Website](https://juanlobl.github.io/)
 
 ### [Linkedin](https://www.linkedin.com/in/juanlobl/)
 
