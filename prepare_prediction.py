@@ -1,6 +1,7 @@
 import pandas as pd, requests, re
 from bs4 import BeautifulSoup
 from preprocess import country_to_continent
+from df_fights_creation import STATS_COLS, add_record_features
 
 def get_next_event_link(url = "http://ufcstats.com/statistics/events/upcoming"):
     """
@@ -93,7 +94,7 @@ def scrape_future_fight(fight_link, date):
     
     if weight_class_raw:
         # Extract known UFC divisions using regex
-        match = re.search(r"(Featherweight|Lightweight|Welterweight|Middleweight|Heavyweight|Flyweight|Bantamweight|Catch Weight)", weight_class_raw, re.IGNORECASE)
+        match = re.search(r"((?:Women's )?(?:Strawweight|Flyweight|Bantamweight|Featherweight)|Lightweight|Welterweight|Middleweight|(?:Light )?Heavyweight|Catch Weight)", weight_class_raw, re.IGNORECASE)
         if match:
             weight_class = match.group(1)
         # Detect "title bout" phrases
@@ -142,120 +143,26 @@ def prepare_season(date):
     else:
         return "Fall"
 
-def fighter_historical_stats(fighter_name, date):
+def fighter_historical_stats(fighter_name, date, df=None):
     """
-    Compute historical statistics for a given fighter before a certain date.
-    It combines data from 'all_ufc_data_processed.csv' (per-fight stats)
-    and 'df_fights.csv' (aggregated fight info) to generate:
-    - Averages of key performance metrics
-    - Career totals (wins, losses, streaks, experience, etc.)
-    - Whether this is the fighter's debut
+    Compute the statistics of a fighter before a certain date, with the same
+    functions that build the training data.
 
     Args:
         fighter_name (str)
         date (datetime or str)
+        df (pd.DataFrame, optional): Per-fighter data. Default loads 'data/all_ufc_data_processed.csv'.
     
     Returns:
-        dict: Fighter historical stats up to the given date.
+        dict: Averages, record and debut flag up to the given date.
     """
     
-    df = pd.read_csv("data/all_ufc_data_processed.csv")
-    df_fights = pd.read_csv("data/df_fights.csv")
+    if df is None:
+        df = pd.read_csv("data/all_ufc_data_processed.csv")
 
-    # Filter past fights for this fighter
-    fighter_past_fights = df[
-        (df["Name"] == fighter_name)
-        & 
-        (pd.to_datetime(df["Date"], errors='coerce') < pd.to_datetime(date, errors='coerce'))
-    ].sort_values(by="Date", ascending=False).reset_index(drop=True)
-    
-    # Columns whose mean we’ll calculate (performance averages)
-    columns_to_calculate_mean = [
-        "Totals_KD", "Totals_Rev", "Totals_Sub_att", "Totals_Td_Pct", "Totals_Str_Landed", "Totals_Str_Attempted", "Totals_Ctrl_Sec",
-        "Sig_Str_Landed", "Sig_Str_Attempted", "Sig_Str_Landed_Body", "Sig_Str_Attempted_Body", "Sig_Str_Landed_Head", "Sig_Str_Attempted_Head", "Sig_Str_Landed_Leg", "Sig_Str_Attempted_Leg", 
-        "Sig_Str_Landed_Clinch", "Sig_Str_Attempted_Clinch", "Sig_Str_Landed_Distance", "Sig_Str_Attempted_Distance", "Sig_Str_Landed_Ground", "Sig_Str_Attempted_Ground"
-        ]
-
-    columns_to_calculate_totals = ["Wins", "Losses", "Draws", "Total_Fights", "Win_Streak", "Lose_Streak", "Experience_Years", "Days_Since_Last_Fight"]
-    
-
-    # Filter 'df_fights' for previous fights where this fighter participated
-    df_fights_filtered = df_fights[
-        ((df_fights["Fighter_A_Name"] == fighter_name) | (df_fights["Fighter_B_Name"] == fighter_name)) 
-        & 
-        (pd.to_datetime(df_fights["Date"], errors='coerce') < pd.to_datetime(date, errors='coerce'))
-    ].sort_values(by="Date", ascending=False).reset_index(drop=True)
-    
-    # If fighter has no previous fights -> debut case
-    if df_fights_filtered.empty:
-        totals_dict = {**{col: 0 for col in columns_to_calculate_totals[:-1]}, **{"Days_Since_Last_Fight": None}}
-    else:
-        last_fight = df_fights_filtered.iloc[0]
-        # Determine if fighter was in A or B corner and update stats accordingly
-        if last_fight["Fighter_A_Name"] == fighter_name:
-            if last_fight["Winner_A"] == 1:
-                # Fighter A won last fight: 
-                    # Wins and Win_Streak adds 1
-                    # Losses and Draws stay the same
-                    # Lose_Streak resets to 0
-                totals_dict = {
-                    "Wins": last_fight["Fighter_A_Wins"] + 1,
-                    "Losses": last_fight["Fighter_A_Losses"],
-                    "Draws": last_fight["Fighter_A_Draws"],
-                    "Win_Streak": last_fight["Fighter_A_Win_Streak"] + 1,
-                    "Lose_Streak": 0
-                }
-            else:
-                # Fighter A lost last fight
-                    # Wins and Draws stay the same
-                    # Losses and Lose_Streak adds 1
-                    # Win_Streak resets to 0
-                totals_dict = {
-                    "Wins": last_fight["Fighter_A_Wins"],
-                    "Losses": last_fight["Fighter_A_Losses"] + 1,
-                    "Draws": last_fight["Fighter_A_Draws"],
-                    "Win_Streak": 0,
-                    "Lose_Streak": last_fight["Fighter_A_Lose_Streak"] + 1,
-                }
-            # Total_Fights always adds 1
-            totals_dict["Total_Fights"] = last_fight["Fighter_A_Total_Fights"] + 1
-        
-        else:               # If the fighter is the fighter B in the last fight
-            if last_fight["Winner_A"] == 0:
-                # Fighter B won last fight
-                    # Wins and Win_Streak adds 1
-                    # Losses and Draws stay the same
-                    # Lose_Streak resets to 0
-                totals_dict = {
-                    "Wins": last_fight["Fighter_B_Wins"] + 1,
-                    "Losses": last_fight["Fighter_B_Losses"],
-                    "Draws": last_fight["Fighter_B_Draws"],
-                    "Win_Streak": last_fight["Fighter_B_Win_Streak"] + 1,
-                    "Lose_Streak": 0,
-                }
-            else:
-            # Fighter B lost last fight
-                # Wins and Draws stay the same
-                # Losses and Lose_Streak adds 1
-                # Win_Streak resets to 0
-                totals_dict = {
-                    "Wins": last_fight["Fighter_B_Wins"],
-                    "Losses": last_fight["Fighter_B_Losses"] + 1,
-                    "Draws": last_fight["Fighter_B_Draws"],
-                    "Win_Streak": 0,
-                    "Lose_Streak": last_fight["Fighter_B_Lose_Streak"] + 1,
-                }
-            # Total_Fights always adds 1
-            totals_dict["Total_Fights"] = last_fight["Fighter_B_Total_Fights"] + 1
-        
-        # Compute experience in years and time since last fight
-        totals_dict["Experience_Years"] = (pd.to_datetime(date, errors='coerce') - pd.to_datetime(df_fights_filtered.iloc[-1]["Date"], errors='coerce')).days / 365
-        totals_dict["Days_Since_Last_Fight"] = (pd.to_datetime(date, errors='coerce') - pd.to_datetime(last_fight["Date"], errors='coerce')).days
-
-    # Return combined averages + totals + debut flag
-    if df_fights_filtered.empty:
-        return {**{col: 0 for col in columns_to_calculate_mean}, **totals_dict, **{"Is_Debut": 1}} 
-    return {**fighter_past_fights[columns_to_calculate_mean].mean().to_dict(), **totals_dict, **{"Is_Debut": 0}}
+    past = df[(df["Name"] == fighter_name) & (pd.to_datetime(df["Date"], format="mixed") < pd.to_datetime(date))]
+    record = {key[1:]: value for key, value in add_record_features("", past, date).items()}
+    return {**past[STATS_COLS].mean().fillna(0).to_dict(), **record, "Is_Debut": int(past.empty)}
 
 def get_upcoming_fights(url):
     """

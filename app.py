@@ -12,6 +12,7 @@ from df_fights_creation import main as df_fights_main
 from prepare_prediction import main as prepare_prediction_main
 from prediction import main as prediction_main, make_train_model
 from update import main as update_main
+from odds_data import main as odds_main
 from get_results import calculate_results, show_betting_suggestions
 
 def init_driver(headless=True, chrome_version=149):
@@ -80,12 +81,8 @@ def main():
     URL_COMPLETED = "http://ufcstats.com/statistics/events/completed?page=all"
     URL_UPCOMING = "http://ufcstats.com/statistics/events/upcoming"
     
-    # Initialize the Selenium driver (headless mode)
-    try:
-        DRIVER = init_driver(headless=True)
-    except WebDriverException as e:
-        print(f"Error initializing web driver: {e}")
-        sys.exit(1)
+    # The browser is only started by the options that scrape with it
+    driver = None
     
     # Infinite loop for menu-driven interface
     while True:
@@ -96,9 +93,11 @@ def main():
         if choice == "1":
             print("\nStarting initial setup...")
             try:
-                webscrape_main(URL_COMPLETED, DRIVER)
+                driver = driver or init_driver(headless=True)
+                webscrape_main(URL_COMPLETED, driver)
                 preprocess_main()
                 df_fights_main()
+                odds_main()
                 print("Initial setup completed successfully!")
             except Exception as e:
                 print(f"Error during initial setup: {e}")
@@ -117,9 +116,10 @@ def main():
             budget = float(budget_input) if budget_input else 100
             print(f"\nPreparing upcoming fights and generating predictions with budget: {budget}...")
             try:
-                prepare_prediction_main(URL_UPCOMING, DRIVER)
+                if prepare_prediction_main(URL_UPCOMING) is None:
+                    continue
                 result = prediction_main(budget=budget)
-                print(result[['Fighter_A_Name', 'Fighter_B_Name', 'Date', 'Odds_A', 'Odds_B', 'Winner_A_Probability', 'Bet', 'Bet_EV', 'Bet_Risk']])
+                print(result[['Fighter_A_Name', 'Fighter_B_Name', 'Date', 'Odds_A', 'Odds_B', 'Winner_A_Probability', 'Bet', 'Bet_EV', 'Stake_Amount']])
             except Exception as e:
                 print(f"Error generating predictions: {e}")
         
@@ -134,7 +134,8 @@ def main():
         elif choice == "5":
             print("\nRefreshing UFC data with new events...")
             try:
-                result = update_main(URL_COMPLETED, DRIVER)
+                driver = driver or init_driver(headless=True)
+                result = update_main(URL_COMPLETED, driver)
                 if result is None:
                     print("No new events found to scrape, data is already refreshed.")
                 else:
@@ -153,6 +154,8 @@ def main():
         # Option 7: Exit program
         elif choice == "7":
             print("Exiting application. Goodbye!")
+            if driver is not None:
+                driver.quit()
             sys.exit()
 
         # Invalid input handling

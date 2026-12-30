@@ -1,111 +1,119 @@
-import pandas as pd, xgboost as xgb, joblib, warnings
-from sklearn.model_selection import GridSearchCV
+import joblib
+import pandas as pd
+import xgboost as xgb
+from sklearn.model_selection import GridSearchCV, TimeSeriesSplit
 
-def make_train_model(training_set = pd.read_csv("data/df_fights_with_odds.csv")):
+from betting import cap_event, expected_value, kelly_stake, load_strategy, pick_side
+
+TRAINING_PATH = "data/df_fights_with_odds.csv"
+UPCOMING_PATH = "data/upcoming_fights.csv"
+MODEL_PATH = "model/xgb_model.json"
+COLUMNS_PATH = "model/feature_columns.pkl"
+
+# Identifiers, facts only known after the fight, and the label
+NOT_FEATURES = ['Fighter_A_Name', 'Fighter_B_Name', 'Date', 'Referee', 'Location', 'Country', 'N_Rounds',
+                'Max_Time', 'Method', 'Round', 'Time', 'Time_format', 'Winner_A', 'fight_id']
+
+PARAM_GRID = {
+    'n_estimators': [80, 120],
+    'learning_rate': [0.01, 0.05, 0.1],
+    'max_depth': [3, 4, 5],
+}
+
+def encode_features(df, columns=None):
     """
-    Train an XGBoost model using historical fight data.
+    Turn fights into the numeric matrix used by the model.
 
-    This function performs preprocessing, one-hot encoding, hyperparameter tuning 
-    with GridSearchCV, and saves the best trained model along with the feature column names.
-    
     Args:
-        training_set (pd.DataFrame, optional): The dataset containing historical fights and outcomes.
-            Default loads 'data/df_fights_with_odds.csv'.
-    
+        df (pd.DataFrame): Fights, with Odds_A and Odds_B.
+        columns (list, optional): Columns of the trained model. Needed for prediction: a single
+            event does not contain every weight class, continent or season.
+
+    Returns:
+        pd.DataFrame: Feature matrix.
+    """
+
+    X = df.drop(columns=NOT_FEATURES, errors='ignore')
+    X = pd.get_dummies(X, columns=["Weight_Class", "Continent", "Season"])
+    if columns is not None:
+        X = X.reindex(columns=columns, fill_value=0)
+    # Same treatment of missing history as in the training data (debuts are filled with 0)
+    return X.apply(pd.to_numeric, errors='coerce').fillna(0).astype(float)
+
+def fit_model(X, y):
+    """
+    Fit XGBoost with hyperparameters chosen by temporal cross-validation: each fold is validated
+    on fights later than the ones it was trained on. Rows must be sorted by date.
+    Log-loss is optimised because the bets depend on the probabilities, not on the predicted winner.
+    """
+
+    model = xgb.XGBClassifier(objective='binary:logistic', eval_metric='logloss', subsample=0.8,
+                              colsample_bytree=0.9, random_state=42, n_jobs=1)
+    grid = GridSearchCV(model, PARAM_GRID, scoring='neg_log_loss', cv=TimeSeriesSplit(n_splits=4), n_jobs=-1)
+    grid.fit(X, y)
+    return grid.best_estimator_
+
+def make_train_model(training_set=None):
+    """
+    Train the model with all the historical fights and save it with its feature columns.
+
+    Args:
+        training_set (pd.DataFrame, optional): Historical fights. Default loads 'data/df_fights_with_odds.csv'.
+
     Returns:
         bool: True if training and saving were successful.
     """
-    
-    # Encode categorical features into dummy variables (one-hot encoding)
-    training_set = pd.get_dummies(training_set, columns=["Weight_Class", "Continent", "Season"], drop_first=True)
-    
-    # Define target variable (label) and training features
-    y_train = training_set["Winner_A"]
-    X_train = training_set.drop(columns=['Fighter_A_Name', 'Fighter_B_Name', 'Date', 'Referee', 'Location', 'Country',
-                                'N_Rounds', 'Max_Time', 'Method', 'Round', 'Time', 'Time_format', 'Winner_A', 'fight_id'])
-    
-    # Create base model with consistent random state for reproducibility
-    xgb_model = xgb.XGBClassifier(objective='binary:logistic', eval_metric='logloss', random_state=42)
-    
-    # Define grid of hyperparameters to search
-    param_grid = {
-        'n_estimators': [80, 100, 120],
-        'learning_rate': [0.01, 0.05, 0.1],
-        'max_depth': [3, 4, 5],
-        'subsample': [0.7, 0.8, 0.9],
-        'colsample_bytree': [0.8, 0.9, 1]
-    }
 
-    # Perform 5-fold cross-validation to find best hyperparameters
-    grid = GridSearchCV(estimator=xgb_model, param_grid=param_grid, scoring='accuracy', cv=5)
-    
-    # Train the model with cross-validation
-    grid.fit(X_train, y_train)
-    
-    # Save the best trained model and feature names for later use
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        joblib.dump(grid.best_estimator_, 'model/xgb_model.pkl')
-        joblib.dump(X_train.columns, 'model/feature_columns.pkl')
-    
+    if training_set is None:
+        training_set = pd.read_csv(TRAINING_PATH)
+    training_set = training_set.sort_values("Date", kind="stable")
+
+    X_train = encode_features(training_set)
+    model = fit_model(X_train, training_set["Winner_A"])
+
+    model.save_model(MODEL_PATH)
+    joblib.dump(list(X_train.columns), COLUMNS_PATH)
+    print(f"Model trained with {len(X_train)} fights until {training_set['Date'].max()}.")
+
     return True
 
-def make_prediction(testing_set = pd.read_csv("data/upcoming_fights.csv")):
+def make_prediction(testing_set=None):
     """
     Generate predictions using the trained XGBoost model.
 
     Args:
-        testing_set (pd.DataFrame, optional): Dataset with upcoming fights (no actual outcomes yet).
+        testing_set (pd.DataFrame, optional): Upcoming fights with Odds_A and Odds_B.
             Default loads 'data/upcoming_fights.csv'.
-    
+
     Returns:
         pd.DataFrame: A DataFrame containing predicted outcomes and probabilities.
     """
-    
-    # Load the trained model and training feature columns
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        model = joblib.load('model/xgb_model.pkl')
-        train_columns = joblib.load('model/feature_columns.pkl')
-    
-    # Encode categorical variables in test data
-    testing_set = pd.get_dummies(testing_set, columns=["Weight_Class", "Continent", "Season"], drop_first=True)
-    
-    # Remove unnecessary columns not used for prediction
-    X_test = testing_set.drop(columns=['Fighter_A_Name', 'Fighter_B_Name', 'Date', 'Referee', 'Location', 'Country',
-                                'N_Rounds', 'Max_Time', 'Method', 'Round', 'Time', 'Time_format', 'Winner_A'])
-    
-    # Ensure 'Oddss_A' and 'Odds_B' are numeric
-    X_test['Odds_A'] = pd.to_numeric(X_test['Odds_A'], errors='coerce')
-    X_test['Odds_B'] = pd.to_numeric(X_test['Odds_B'], errors='coerce')
-    
-    # Ensure test set columns match training set columns (fill missing with zeros)
-    X_test = X_test.reindex(columns=train_columns, fill_value=0)
-    
-    # Generate predictions and their associated probabilities
-    y_pred = model.predict(X_test)
+
+    if testing_set is None:
+        testing_set = pd.read_csv(UPCOMING_PATH)
+
+    model = xgb.XGBClassifier()
+    model.load_model(MODEL_PATH)
+    X_test = encode_features(testing_set, columns=joblib.load(COLUMNS_PATH))
     y_pred_proba = model.predict_proba(X_test)[:, 1]        # Probability of Fighter A winning
 
-    # Build DataFrame to display results and predictions
-    df_predicted = pd.DataFrame({
+    return pd.DataFrame({
         'Fighter_A_Name': testing_set['Fighter_A_Name'],
         'Fighter_B_Name': testing_set['Fighter_B_Name'],
         'Date': testing_set['Date'],
-        'Odds_A': testing_set['Odds_A'],
-        'Odds_B': testing_set['Odds_B'],
-        'Winner_A_Predicted': y_pred,
+        'Odds_A': testing_set['Odds_A'].astype(float),
+        'Odds_B': testing_set['Odds_B'].astype(float),
+        'Winner_A_Predicted': (y_pred_proba > 0.5).astype(int),
         'Winner_A_Probability': y_pred_proba,
         'Winner_B_Probability': 1 - y_pred_proba
     })
-
-    return df_predicted
 
 def get_odds():
     """
     Retrieve betting odds for each upcoming fight interactively from the user.
 
     Returns:
-        pd.DataFrame: A DataFrame including fight IDs and betting odds entered by the user.
+        pd.DataFrame: A DataFrame including the upcoming fights and the betting odds entered by the user.
     
     Raises:
         FileNotFoundError: If the file 'data/upcoming_fights.csv' does not exist.
@@ -117,7 +125,7 @@ def get_odds():
         raise FileNotFoundError("The file data/upcoming_fights.csv does not exist.")
     
     df_prepared['Date'] = pd.to_datetime(df_prepared['Date'], errors='coerce')
-    df_prepared['fight_id'], df_prepared['Odds_A'], df_prepared['Odds_B'] = None, None, None
+    df_prepared['Odds_A'], df_prepared['Odds_B'] = None, None
     
     # Loop through each fight and ask the user for betting odds
     for _, row in df_prepared.iterrows():
@@ -134,96 +142,44 @@ def get_odds():
             except ValueError:
                 print("Invalid input. Please enter numeric values for the odds.")
         
-        # Create a unique fight ID for each matchup
-        fighter_a = str(row['Fighter_A_Name'].strip().replace(" ", "_").lower())
-        fighter_b = str(row['Fighter_B_Name'].strip().replace(" ", "_").lower())
-        date_str = row['Date'].strftime("%Y_%m_%d") if pd.notnull(row['Date']) else "unknown_date"
-        fight_id = f"{fighter_a}-{fighter_b}-{date_str}"
-        
-        # Store odds and ID in the DataFrame
-        df_prepared.loc[_, 'fight_id'] = fight_id
+        # Store odds in the DataFrame
         df_prepared.loc[_, 'Odds_A'] = odds_a
         df_prepared.loc[_, 'Odds_B'] = odds_b
 
     return df_prepared
 
-def make_betting_suggestions(df_with_odds, bankroll=100):
+def make_betting_suggestions(df_with_odds, bankroll=100, strategy=None):
     """
-    Generate betting suggestions based on expected value (EV) and risk level.
+    Generate betting suggestions with fractional Kelly stakes.
 
     Args:
-        df_with_odds (pd.DataFrame): DataFrame with predicted probabilities and betting odds.
+        df_with_odds (pd.DataFrame): Predicted probabilities and odds for the fights of one event.
         bankroll (float, optional): Total bankroll for bet sizing. Default is 100.
+        strategy (dict, optional): Thresholds 'min_ev' and 'min_p'. None means that the backtest
+            found no edge over the market, so no bet is suggested.
 
     Returns:
-        pd.DataFrame: DataFrame including suggested bets, EV, risk category, and stake amount.
+        pd.DataFrame: The input plus expected values, suggested bet and stake.
     """
-    
+
     df = df_with_odds.copy()
+    p_a, odds_a, odds_b = df['Winner_A_Probability'], df['Odds_A'], df['Odds_B']
 
-    # Calculate Expected Value (EV) for both fighters
-    df['Expected_Value_A'] = df['Winner_A_Probability'] * df['Odds_A'] - 1
-    df['Expected_Value_B'] = df['Winner_B_Probability'] * df['Odds_B'] - 1
+    df['Expected_Value_A'] = expected_value(p_a, odds_a)
+    df['Expected_Value_B'] = expected_value(1 - p_a, odds_b)
+    df['Bet'], df['Bet_EV'], df['Bet_Fighter_A'], df['Stake_Amount'] = 'No Bet', 0.0, 'No Bet', 0.0
+    if strategy is None:
+        return df
 
-    # Define logic to select which fighter to bet on
-    def select_bet(row, th = 1, m = 0.5, bankroll = bankroll):
-        """
-        Decide which fighter to bet on based on expected value and probability thresholds.
-        Returns the selected fighter, EV, encoded bet (1 for A, 0 for B), and risk level.
-        """
-        ev_a, ev_b = row['Expected_Value_A'], row['Expected_Value_B']
-        p_a, p_b = row['Winner_A_Probability'], row['Winner_B_Probability']
-        
-        # Risk category determination based on EV margin
-        def bet_risk(ev):
-            if ev <= th:
-                return 'No Bet'
-            elif ev >= th * 1.6:
-                return 'Low'
-            elif ev >= th * 1.3:
-                return 'Medium'
-            else:
-                return 'High'
-
-        # Conditional logic for selecting bets
-        if ev_a <= 0 and ev_b <= 0:
-            # Neither fighter has positive EV → skip bet
-            return 'No Bet', 0, 'No Bet', 'No Bet'
-        if ev_a >= ev_b and ev_a > th and p_a > m:
-            # Fighter A has better EV than Fighter B, EV is greater than minimum, and sufficient win probability
-            return row['Fighter_A_Name'], ev_a, 1, bet_risk(ev_a)
-        elif ev_b > ev_a and ev_b > th and p_b > m:
-            # Fighter B has better EV than Fighter A, EV is greater than minimum, and sufficient win probability
-            return row['Fighter_B_Name'], ev_b, 0, bet_risk(ev_b)
-        else:
-            # No favorable bet found
-            return 'No Bet', 0, 'No Bet', 'No Bet'
-
-    # Apply bet selection to each row and unpack results into new columns
-    bet_info = df.apply(select_bet, axis=1, result_type='expand')
-    df['Bet'] = bet_info[0]
-    df['Bet_EV'] = bet_info[1]
-    df['Bet_Fighter_A'] = bet_info[2]
-    df['Bet_Risk'] = bet_info[3]
-
-    # Assign stake amount based on risk category
-    def select_stake(row, initial_bankroll = bankroll):
-        """
-        Allocate stake proportionally to risk:
-            - Low risk: 30% of bankroll
-            - Medium risk: 15% of bankroll
-            - High risk: 5% of bankroll
-        """
-        
-        if row['Bet_Risk'] == 'Low':
-            return initial_bankroll * 0.3
-        elif row['Bet_Risk'] == 'Medium':
-            return initial_bankroll * 0.15
-        elif row['Bet_Risk'] == 'High':
-            return initial_bankroll * 0.05
-        return 0
-    
-    df['Stake_Amount'] = df.apply(select_stake, axis=1)
+    side = pick_side(p_a, odds_a, odds_b, strategy['min_ev'], strategy['min_p'])
+    df['Bet_Fighter_A'] = df['Bet_Fighter_A'].astype(object)
+    for value, corner, p in ((1, 'A', p_a), (0, 'B', 1 - p_a)):
+        chosen = side == value
+        df.loc[chosen, 'Bet'] = df.loc[chosen, f'Fighter_{corner}_Name']
+        df.loc[chosen, 'Bet_EV'] = df.loc[chosen, f'Expected_Value_{corner}']
+        df.loc[chosen, 'Bet_Fighter_A'] = value
+        df.loc[chosen, 'Stake_Amount'] = kelly_stake(p[chosen], df.loc[chosen, f'Odds_{corner}'])
+    df['Stake_Amount'] = (cap_event(df['Stake_Amount']) * bankroll).round(2)
 
     return df
 
@@ -254,8 +210,12 @@ def main(budget = 100):
     print("Predictions made successfully.")
     
     # Generate betting suggestions using predictions
-    df_betting_suggestions = make_betting_suggestions(df_predicted, budget)
-    print("Betting suggestions generated successfully.")
+    strategy = load_strategy()
+    df_betting_suggestions = make_betting_suggestions(df_predicted, budget, strategy)
+    if strategy is None:
+        print("The backtest found no edge over the market: probabilities are shown, but no bet is suggested.")
+    else:
+        print("Betting suggestions generated successfully.")
     
     # Save the output to CSV for future reference
     df_betting_suggestions.to_csv("data/last_predictions.csv", index=False)

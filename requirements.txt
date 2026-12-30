@@ -1,12 +1,13 @@
-bs4
-datetime
+beautifulsoup4
 joblib
 matplotlib
 numpy
-pandas
-re
+pandas>=2.0
 requests
-sklearn
-sys
-warnings
-xgboost
+scikit-learn
+selenium
+undetected-chromedriver
+xgboost>=2.0
+
+# Tests
+pytest

@@ -1,4 +1,3 @@
-import warnings
 import pandas as pd, requests
 from bs4 import BeautifulSoup
 
@@ -9,8 +8,11 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, WebDriverException
 
 from first_webscrape import get_all_fights_links, scrape_past_fight
-from preprocess import prepare_data
-from df_fights_creation import build_df_fights
+from preprocess import main as preprocess_main
+from df_fights_creation import main as df_fights_main
+from odds_data import MANUAL_ODDS_PATH, main as odds_main, pair_key, parse_dates
+
+HISTORY_PATH = "data/historical_predictions.csv"
 
 def get_past_event_links(url, driver):
     """
@@ -26,7 +28,7 @@ def get_past_event_links(url, driver):
 
     # Load the existing raw dataset
     try:
-        df = pd.read_csv("data/all_ufc_data_raw.csv")
+        df = pd.read_csv("data/all_ufc_data_raw.csv", low_memory=False)
     except FileNotFoundError:
         print("Error: The file 'data/all_ufc_data_raw.csv' was not found.")
         return None
@@ -34,6 +36,8 @@ def get_past_event_links(url, driver):
         print(f"An unexpected error occurred while reading the file: {e}")
         return None
 
+    # Fights saved without statistics are incomplete: their events have to be scraped again
+    df = df[df["Fighter_A_Totals_KD"].notna() | df["Fighter_B_Totals_KD"].notna()]
     
     # Extract and sort event dates from the dataset
     try:
@@ -123,43 +127,47 @@ def get_past_event_links(url, driver):
     print(f'{n} new events found after {last_date_data}.')
     return event_links
 
-def calculate_winner_a(last_predictions, df_new_fights):
+def calculate_winner_a(last_predictions, df_fights):
     """
-    Matches new fights with past predictions to determine if Fighter A won,
-    updating the 'Winner_A' column accordingly.
+    Settles past predictions with the actual results.
 
     Args:
         last_predictions (pd.DataFrame): The dataframe containing the last predictions made.
-        df_new_fights (pd.DataFrame): The dataframe with the newly scraped fight results.
+        df_fights (pd.DataFrame): All the fights with a known result.
 
     Returns:
-        pd.DataFrame: Updated dataframe with 'Winner_A' values filled based on actual outcomes.
+        pd.DataFrame: The predictions whose fight has taken place, with 'Winner_A' filled in
+        (empty for draws and no contests). The rest are left out: they are still pending.
     """
-    
-    updated_last_predictions = last_predictions.copy()
-    
-    # Match predicted fights with their actual outcomes
-    for idx, row in updated_last_predictions.iterrows():
-        
-        matching_fight = df_new_fights[
-            (
-                (df_new_fights['Fighter_A_Name'] == row['Fighter_A_Name']) & (df_new_fights['Fighter_B_Name'] == row['Fighter_B_Name'])
-                |
-                (df_new_fights['Fighter_A_Name'] == row['Fighter_B_Name']) & (df_new_fights['Fighter_B_Name'] == row['Fighter_A_Name'])
-            )
-        ]
 
-        if not matching_fight.empty:
-            fight = matching_fight.iloc[0]
-            if fight['Fighter_A_Name'] == row['Fighter_A_Name']:
-                updated_last_predictions.at[idx, "Winner_A"] = fight["Winner_A"]
-            else:
-                # If order of fighters is reversed, invert the result
-                updated_last_predictions.at[idx, "Winner_A"] = 1 - fight["Winner_A"]
-        else:
-            updated_last_predictions.at[idx, "Winner_A"] = None
+    fights = df_fights.assign(Date=parse_dates(df_fights["Date"]))
+    results = {}
+    for _, fight in fights.iterrows():
+        winner = None
+        if pd.notna(fight["Winner_A"]):
+            winner = fight["Fighter_A_Name"] if fight["Winner_A"] == 1 else fight["Fighter_B_Name"]
+        results[(pair_key(fight["Fighter_A_Name"], fight["Fighter_B_Name"]), fight["Date"])] = winner
 
-    return updated_last_predictions
+    predictions = last_predictions.assign(Date=parse_dates(last_predictions["Date"]))
+    keys = [(pair_key(a, b), date) for a, b, date in
+            zip(predictions["Fighter_A_Name"], predictions["Fighter_B_Name"], predictions["Date"])]
+    predictions["Winner_A"] = [
+        None if results.get(key) is None else int(pair_key(results[key], "") == pair_key(name, ""))
+        for key, name in zip(keys, predictions["Fighter_A_Name"])
+    ]
+    return predictions[[key in results for key in keys]]
+
+def append_unique(path, new):
+    """Append fights to a CSV, keeping only the last version of each fight."""
+    new = new.assign(Date=parse_dates(new["Date"]).dt.strftime("%Y-%m-%d"))
+    try:
+        old = pd.read_csv(path)
+        new = pd.concat([old.assign(Date=parse_dates(old["Date"]).dt.strftime("%Y-%m-%d")), new], ignore_index=True)
+    except FileNotFoundError:
+        pass
+    pairs = [pair_key(a, b) for a, b in zip(new["Fighter_A_Name"], new["Fighter_B_Name"])]
+    repeated = new.assign(pair=pairs).duplicated(["pair", "Date"], keep="last")
+    new[~repeated].to_csv(path, index=False)
 
 def refresh_data(url, driver):
     """
@@ -178,7 +186,7 @@ def refresh_data(url, driver):
 
     # Load the existing raw data    
     try:
-        df = pd.read_csv("data/all_ufc_data_raw.csv")
+        df = pd.read_csv("data/all_ufc_data_raw.csv", low_memory=False)
     except FileNotFoundError:
         print("Error: The file 'data/all_ufc_data_raw.csv' was not found.")
         return None
@@ -211,6 +219,12 @@ def refresh_data(url, driver):
     
     # Create a dataframe with all new fights
     df_new = pd.DataFrame(all_fighters_data)
+
+    # Without statistics a fight cannot be used, and it will be scraped again in the next refresh
+    stats = df_new.reindex(columns=["Fighter_A_Totals_KD", "Fighter_B_Totals_KD"])
+    without_stats = stats.isna().all(axis=1).sum() // 2
+    if without_stats:
+        print(f"Warning: {without_stats} of {len(df_new) // 2} fights were scraped without statistics.")
     
     # Append new data to existing raw data
     df = pd.concat([df, df_new], ignore_index=True)
@@ -220,77 +234,26 @@ def refresh_data(url, driver):
     df.to_csv("data/all_ufc_data_raw.csv", index=False)
     print("Data scraped and saved to 'data/all_ufc_data_raw.csv'")
     
-    # Process new fights and save
-    df_new_processed = prepare_data(df_new)
-    df_processed = pd.read_csv("data/all_ufc_data_processed.csv")
-    
-    df_processed = pd.concat([df_processed, df_new_processed], ignore_index=True)
-    df_processed.drop_duplicates(subset=['Name', 'Opponent', 'Date'], keep='last', inplace=True)
-    df_processed.reset_index(drop=True, inplace=True)
-    
-    df_processed.to_csv("data/all_ufc_data_processed.csv", index=False)
-    print("Data preprocessed and saved to 'data/all_ufc_data_processed.csv'")
-
-    # Update the fights dataframe (aggregated by fight)
-    df_new_fights = build_df_fights(df_new_processed)
-    df_fights = pd.read_csv("data/df_fights.csv")
-    
-    df_fights_to_save = pd.concat([df_fights, df_new_fights], ignore_index=True)
-    df_fights_to_save.drop_duplicates(subset=['Fighter_A_Name', 'Fighter_B_Name', 'Date'], keep='last', inplace=True)
-    df_fights_to_save.reset_index(drop=True, inplace=True)
-    
-    df_fights_to_save.to_csv("data/df_fights.csv", index=False)
-    print("Fights dataframe updated and saved to 'data/df_fights.csv'")
-    
-    # Update df_fights_with_odds.csv
+    # The odds typed by the user are stored with the names of the fighters
     try:
         last_predictions = pd.read_csv("data/last_predictions.csv")
+        append_unique(MANUAL_ODDS_PATH, last_predictions[["Fighter_A_Name", "Fighter_B_Name", "Date", "Odds_A", "Odds_B"]])
     except FileNotFoundError:
-        print(f'Error while trying to read "data/last_predictions.csv".')
-    try:
-        df_fights_with_odds = pd.read_csv("data/df_fights_with_odds.csv")
-    except FileNotFoundError:
-        print(f'Error while trying to read "data/df_fights_with_odds.csv".')
-    
-    odds_a, odds_b = last_predictions['Odds_A'], last_predictions['Odds_B']
-    
-    df_new_fights_with_odds = df_new_fights.copy()
-    
-    def create_fight_id(row):
-        f_a, f_b, d = str(row['Fighter_A_Name'].strip().replace(" ", "_").lower()), str(row['Fighter_B_Name'].strip().replace(" ", "_").lower()), row['Date'].strftime("%Y_%m_%d") if pd.notnull(row['Date']) else None
-        return f'{f_a}-{f_b}-{d}'
-    
-    # Apply odds and unique identifiers to new fights
-    df_new_fights_with_odds['Date'] = pd.to_datetime(df_new_fights_with_odds['Date'], errors='coerce')
-    df_new_fights_with_odds['fight_id'] = df_new_fights_with_odds.apply(create_fight_id, axis=1)
-    df_new_fights_with_odds['Odds_A'] = odds_a
-    df_new_fights_with_odds['Odds_B'] = odds_b
-    
-    df_fights_with_odds = pd.concat([df_fights_with_odds, df_new_fights_with_odds], ignore_index=True)
-    df_fights_with_odds.drop_duplicates(subset=['Fighter_A_Name', 'Fighter_B_Name', 'Date'], keep='last', inplace=True)
-    df_fights_with_odds.reset_index(drop=True, inplace=True)
-    
-    df_fights_with_odds.to_csv("data/df_fights_with_odds.csv", index=False)
-    print("Fights with odds dataframe updated and saved to 'data/df_fights_with_odds.csv'.")
+        last_predictions = None
 
-    # Update or create historical predictions file
-    try:
-        historical_predictions = pd.read_csv("data/historical_predictions.csv")
-        
-        updated_last_predictions = calculate_winner_a(last_predictions, df_new_fights)
-        
-        # Catch warning
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            historical_predictions = pd.concat([historical_predictions, updated_last_predictions], ignore_index=True)
-        
-        historical_predictions.reset_index(drop=True, inplace=True)
-        historical_predictions.to_csv("data/historical_predictions.csv", index=False)
+    # Rebuild every dataset from the raw data: the features of a fight need the whole history of its fighters
+    if preprocess_main() is None:
+        return None
+    df_fights = df_fights_main()
+    if df_fights is None:
+        return None
+    odds_main()
 
-    except FileNotFoundError:
-        updated_last_predictions = calculate_winner_a(last_predictions, df_new_fights)
-        updated_last_predictions.to_csv("data/historical_predictions.csv", index=False)
-        
+    if last_predictions is not None:
+        settled = calculate_winner_a(last_predictions, df_fights)
+        if not settled.empty:
+            append_unique(HISTORY_PATH, settled)
+
     return "Data refresh completed successfully."
 
 
