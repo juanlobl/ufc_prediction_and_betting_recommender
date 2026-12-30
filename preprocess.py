@@ -98,7 +98,8 @@ def preprocess_date_column(df):
     Clean the 'Date' column and derive the 'Season' column.
     """
     df['Date'] = df['Date'].str.replace("Date:", "").str.strip()
-    df['Date'] = pd.to_datetime(df['Date'], errors='coerce')
+    # The raw file mixes 'August 23, 2025' and '2025-09-06'
+    df['Date'] = pd.to_datetime(df['Date'], format='mixed')
     df['Season'] = df['Date'].dt.month.apply(month_to_season)
 
     return df
@@ -215,7 +216,7 @@ def preprocess_totals(df):
     
     return df
 
-def prepare_data(df_initial = pd.read_csv("data/all_ufc_data_raw.csv")):
+def prepare_data(df_initial):
     """
     Complete UFC dataset preprocessing pipeline.
     
@@ -270,7 +271,7 @@ def main(input_file="data/all_ufc_data_raw.csv", output_file="data/all_ufc_data_
     print(f"Loading raw UFC data from '{input_file}'...")
     
     try:
-        df_raw = pd.read_csv(input_file)
+        df_raw = pd.read_csv(input_file, low_memory=False)
     except FileNotFoundError:
         print(f"Error: The input file '{input_file}' was not found.")
         return None
