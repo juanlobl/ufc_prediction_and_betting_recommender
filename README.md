@@ -43,6 +43,17 @@ Return of flat one-unit bets, 2013-2025:
 
 An earlier version of this README claimed a 60 % backtested ROI. It was false: the odds of half of the fights were assigned to the wrong fighter, and the simulation included the training years.
 
+### Second attempt with better data
+
+The scraper only stored **round 1** of each fight as if it were the whole fight, so the model above never saw the rest. A second model was built with complete statistics, Elo, age, height and reach, and more odds, under [rules written beforehand](research/PROTOCOL.md):
+
+| | Log-loss, model minus market (95 % CI) | ROI of its bets (95 % CI) |
+|---|---|---|
+| Development, 2012-2021 | −0.0038 (−0.0076 to +0.0001) | +11.5 % (+4.0 % to +19.5 %), 994 bets |
+| **Exam, 2022-2026** | **+0.0006 (−0.0045 to +0.0059)** | **+3.4 % (−8.7 % to +15.6 %)**, 323 bets |
+
+It matched the market but did not beat it, so it failed the exam. The development ROI is optimistic because the settings were chosen on those years. The app still uses the first model.
+
 ### How the backtest works
 
 - The betting thresholds (minimum EV and minimum probability) of each year are chosen using only the predictions of previous years, by the lower limit of the 95 % interval of their ROI.
@@ -54,6 +65,7 @@ An earlier version of this README claimed a 60 % backtested ROI. It was false: t
 
 - Odds are missing for 5 % of the fights between 2010 and 2022, 24 % in 2023-2024 and 74 % in 2025, when in-play or undated prices had to be discarded.
 - Up to 2024 there is one price per fight and its exact time is unknown. A real bettor may not have got it.
+- The fight statistics used by the app cover only round 1 of each fight.
 - Fighters are identified by name, so namesakes share their statistics.
 - The statistics end on 22 November 2025. Later events were scraped without them, so predictions need a data refresh first.
 
@@ -103,6 +115,7 @@ data/manual_odds.csv ───────┴──► odds_data.py ◄──┘
 │   └── df_fights_with_odds.csv      # Training dataset (Odds_A, Odds_B)
 ├── model/                     # Trained model, its columns and the betting strategy
 ├── reports/                   # Backtest output
+├── research/                  # Second attempt: rules, dataset, experiment and exam
 ├── tests/
 └── notebooks/legacy/          # First version, with wrong results
 ```
