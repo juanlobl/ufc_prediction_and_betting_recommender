@@ -1,6 +1,17 @@
 import pandas as pd
 
+from odds_data import norm_name, parse_dates
+
 pd.set_option('future.no_silent_downcasting', True)
+
+# Statistical columns to compute historical averages
+STATS_COLS = ['Totals_KD','Totals_Rev','Totals_Sub_att','Totals_Td_Pct',
+              'Sig_Str_Landed','Sig_Str_Attempted','Sig_Str_Landed_Body',
+              'Sig_Str_Attempted_Body','Sig_Str_Landed_Head','Sig_Str_Attempted_Head',
+              'Sig_Str_Landed_Leg','Sig_Str_Attempted_Leg','Sig_Str_Landed_Clinch',
+              'Sig_Str_Attempted_Clinch','Sig_Str_Landed_Distance','Sig_Str_Attempted_Distance',
+              'Sig_Str_Landed_Ground','Sig_Str_Attempted_Ground','Totals_Str_Landed',
+              'Totals_Str_Attempted','Totals_Ctrl_Sec']
 
 def add_record_features(prefix, past, fight_date):
     """
@@ -103,7 +114,9 @@ def build_df_fights(df_preprocess = "data/all_ufc_data_processed.csv"):
             return None
     
     # Ensure chronological order for streaks and experience computation
-    df_preprocess = df_preprocess.sort_values("Date").reset_index(drop=True)
+    df_preprocess = df_preprocess.assign(Date=parse_dates(df_preprocess["Date"]).dt.strftime("%Y-%m-%d"))
+    df_preprocess = df_preprocess.sort_values(["Date", "Name", "Opponent"]).reset_index(drop=True)
+    fights_by_fighter = dict(tuple(df_preprocess.groupby("Name")))
 
     fights_data, seen_fights = [], set()
 
@@ -118,12 +131,16 @@ def build_df_fights(df_preprocess = "data/all_ufc_data_processed.csv"):
         if fight_key in seen_fights:
             continue
         
+        # Fighter A is always the first name in alphabetical order. UFCStats lists the winner first
+        # in old events, so keeping its order would leak the result.
+        if norm_name(name_A) > norm_name(name_B):
+            continue
+
         # Find the matching row for the opponent
-        match = df_preprocess[
-            (df_preprocess["Name"] == name_B) & 
-            (df_preprocess["Opponent"] == name_A) & 
-            (df_preprocess["Date"] == fight_date)
-        ]
+        history_A, history_B = fights_by_fighter[name_A], fights_by_fighter.get(name_B)
+        if history_B is None:
+            continue
+        match = history_B[(history_B["Opponent"] == name_A) & (history_B["Date"] == fight_date)]
 
         if match.empty:
             continue        # Skip if the opponent row was not found
@@ -152,24 +169,15 @@ def build_df_fights(df_preprocess = "data/all_ufc_data_processed.csv"):
         }
 
         # Retrieve all past fights for each fighter (before current date)
-        past_A = df_preprocess[(df_preprocess["Name"] == name_A) & (df_preprocess["Date"] < fight_date)]
-        past_B = df_preprocess[(df_preprocess["Name"] == name_B) & (df_preprocess["Date"] < fight_date)]
-
-        # Statistical columns to compute historical averages
-        stats_cols = ['Totals_KD','Totals_Rev','Totals_Sub_att','Totals_Td_Pct',
-                    'Sig_Str_Landed','Sig_Str_Attempted','Sig_Str_Landed_Body',
-                    'Sig_Str_Attempted_Body','Sig_Str_Landed_Head','Sig_Str_Attempted_Head',
-                    'Sig_Str_Landed_Leg','Sig_Str_Attempted_Leg','Sig_Str_Landed_Clinch',
-                    'Sig_Str_Attempted_Clinch','Sig_Str_Landed_Distance','Sig_Str_Attempted_Distance',
-                    'Sig_Str_Landed_Ground','Sig_Str_Attempted_Ground','Totals_Str_Landed',
-                    'Totals_Str_Attempted','Totals_Ctrl_Sec']
+        past_A = history_A[history_A["Date"] < fight_date]
+        past_B = history_B[history_B["Date"] < fight_date]
 
         # Compute mean statistics from fighter history (NaN if no previous fights)
-        mean_A = past_A[stats_cols].mean()
-        mean_B = past_B[stats_cols].mean()
+        mean_A = past_A[STATS_COLS].mean()
+        mean_B = past_B[STATS_COLS].mean()
 
         # Add averaged stats to fight info, prefixing by fighter
-        for col in stats_cols:
+        for col in STATS_COLS:
             fight_info[f"Fighter_A_{col}"] = mean_A[col]
             fight_info[f"Fighter_B_{col}"] = mean_B[col]
 
@@ -177,8 +185,11 @@ def build_df_fights(df_preprocess = "data/all_ufc_data_processed.csv"):
         fight_info.update(add_record_features("Fighter_A", past_A, fight_date))
         fight_info.update(add_record_features("Fighter_B", past_B, fight_date))
 
-        # Outcome label: 1 if Fighter A won, 0 otherwise
-        fight_info["Winner_A"] = 1 if row_A["Win"] == 1 else 0   # o puedes usar el de row_B
+        # Outcome label: 1 if Fighter A won, 0 if Fighter B won, empty for draws and no contests
+        if row_A["Win"] == match.iloc[0]["Win"]:
+            fight_info["Winner_A"] = None
+        else:
+            fight_info["Winner_A"] = int(row_A["Win"] == 1)
 
         fights_data.append(fight_info)
     
@@ -189,8 +200,9 @@ def build_df_fights(df_preprocess = "data/all_ufc_data_processed.csv"):
     df["Fighter_A_Is_Debut"] = df[["Fighter_A_Totals_KD", "Fighter_A_Totals_Str_Landed", "Fighter_A_Totals_Ctrl_Sec"]].isna().all(axis=1).astype(int)
     df["Fighter_B_Is_Debut"] = df[["Fighter_B_Totals_KD", "Fighter_B_Totals_Str_Landed", "Fighter_B_Totals_Ctrl_Sec"]].isna().all(axis=1).astype(int)
     
-    # Replace NaN values with zeros for modeling compatibility
-    df = df.fillna(0)
+    # Replace NaN values with zeros for modeling compatibility (the label keeps its gaps)
+    features = df.columns.drop("Winner_A")
+    df[features] = df[features].fillna(0)
 
     return df
 

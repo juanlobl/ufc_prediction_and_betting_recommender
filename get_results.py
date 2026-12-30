@@ -25,16 +25,16 @@ def calculate_results():
 
     print("Analyzing historical predictions and calculating metrics...")
     
-    # Keep only past fights
+    # Keep only past fights with a winner (draws and no contests refund the stake)
     df['Date'] = pd.to_datetime(df['Date'], errors='coerce').dt.date
-    df = df[df['Date'] < pd.Timestamp.today().date()]
+    df = df[(df['Date'] < pd.Timestamp.today().date()) & df['Winner_A'].notna()]
     
     if len(df) == 0:
         print("No past predictions found in the historical data, so there are no metrics available.")
         return
     
     # --- MODEL PERFORMANCE METRICS ---
-    total_preds = len(df[df['Bet'] != 'No Bet'])
+    total_preds = len(df)
     correct_preds = (df["Winner_A_Predicted"] == df["Winner_A"]).sum()
     accuracy = correct_preds / total_preds if total_preds > 0 else 0
 
@@ -56,7 +56,7 @@ def calculate_results():
         Compute profit or loss for a given bet depending on the predicted and actual winner.
         Returns positive profit for a correct bet, negative for a loss.
         """
-        if row["Bet_Fighter_A"] == 1:  # Bet on Fighter A
+        if row["Bet"] == row["Fighter_A_Name"]:  # Bet on Fighter A
             if row["Winner_A"] == 1:
                 return row["Stake_Amount"] * (row["Odds_A"] - 1)
             else:
@@ -150,7 +150,7 @@ def show_betting_suggestions():
 
     print("Betting Suggestions for Upcoming Event:")
     for _, row in df.iterrows():
-        print(f"For the fight between {row['Fighter_A_Name']} and {row['Fighter_B_Name']} on {row['Date']}: Bet on {row['Bet']} with expected value {row['Bet_EV']:.3f} and {row['Bet_Risk']} risk.")
+        print(f"For the fight between {row['Fighter_A_Name']} and {row['Fighter_B_Name']} on {row['Date']}: Bet on {row['Bet']} with expected value {row['Bet_EV']:.3f} and a stake of {row['Stake_Amount']:.2f}.")
 
 if __name__ == "__main__":
     calculate_results()
